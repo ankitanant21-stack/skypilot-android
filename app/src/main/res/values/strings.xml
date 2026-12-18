@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SkyPilot</string>
+    <string name="accessibility_service_label">SkyPilot Screen Control</string>
+    <string name="accessibility_service_description">Lets SkyPilot see your screen, tap, type, and draw visual guidance overlays when you run a task.</string>
+</resources>

@@ -1,0 +1,522 @@
+package com.skypilot.agent
+
+import android.accessibilityservice.AccessibilityService
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
+import android.os.IBinder
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+class FloatingHudService : Service() {
+
+    private lateinit var windowManager: WindowManager
+    private lateinit var annotationView: OverlayAnnotationView
+    private lateinit var hudContainer: LinearLayout
+    private lateinit var hudParams: WindowManager.LayoutParams
+    private lateinit var statusLabel: TextView
+    private lateinit var inputField: EditText
+    private lateinit var micBtn: Button
+    private lateinit var stopBtn: Button
+    private lateinit var confirmRow: LinearLayout
+    private lateinit var confirmPrompt: TextView
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var agentJob: Job? = null
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var isListening = false
+
+    private val steeringQueue = mutableListOf<String>()
+    private var pendingConfirm: CompletableDeferred<Boolean>? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        startForeground(101, buildNotification())
+        attachAnnotationLayer()
+        attachFloatingHud()
+        AgentBus.isHudRunning.value = true
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        stopCurrentTask()
+        speechRecognizer?.destroy()
+        runCatching { windowManager.removeView(hudContainer) }
+        runCatching { windowManager.removeView(annotationView) }
+        scope.cancel()
+        AgentBus.isHudRunning.value = false
+    }
+
+    private fun buildNotification(): Notification {
+        val channelId = "skypilot_hud"
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel(channelId, "SkyPilot Floating HUD", NotificationManager.IMPORTANCE_LOW)
+        )
+        return Notification.Builder(this, channelId)
+            .setContentTitle("SkyPilot is active")
+            .setContentText("Tap the floating bar to speak or type a task.")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .build()
+    }
+
+    private fun attachAnnotationLayer() {
+        annotationView = OverlayAnnotationView(this)
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        windowManager.addView(annotationView, params)
+    }
+
+    /**
+     * Toggle window focusability so the HUD doesn't steal focus from underlying apps
+     * while the agent is reading rootInActiveWindow or typing into another app.
+     */
+    private fun setHudFocusable(focusable: Boolean) {
+        if (!::hudParams.isInitialized || !hudContainer.isAttachedToWindow) return
+        val newFlags = if (focusable) {
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+        } else {
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+        }
+        if (hudParams.flags != newFlags) {
+            hudParams.flags = newFlags
+            windowManager.updateViewLayout(hudContainer, hudParams)
+        }
+    }
+
+    private fun attachFloatingHud() {
+        val dp = resources.displayMetrics.density
+        fun Int.dp() = (this * dp).toInt()
+
+        hudContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(14.dp(), 10.dp(), 14.dp(), 10.dp())
+            background = GradientDrawable().apply {
+                setColor(Color.argb(238, 15, 23, 42))
+                cornerRadius = 24f * dp
+                setStroke(2, Color.parseColor("#38BDF8"))
+            }
+            elevation = 12f * dp
+        }
+
+        // Top row: drag handle + status + close HUD
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        statusLabel = TextView(this).apply {
+            text = "SkyPilot ready — speak or type"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val closeBtn = TextView(this).apply {
+            text = "✕"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 15f
+            setPadding(10.dp(), 2.dp(), 4.dp(), 2.dp())
+            setOnClickListener { stopSelf() }
+        }
+
+        topRow.addView(statusLabel)
+        topRow.addView(closeBtn)
+
+        // Input row: text box + Mic + Go + Stop
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 6.dp(), 0, 0)
+        }
+
+        inputField = EditText(this).apply {
+            hint = "Tell SkyPilot what to do..."
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1E293B"))
+                cornerRadius = 14f * dp
+            }
+            setPadding(12.dp(), 8.dp(), 12.dp(), 8.dp())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnTouchListener { v, event ->
+                if (event.action == MotionEvent.ACTION_DOWN) {
+                    setHudFocusable(true)
+                    v.requestFocus()
+                }
+                false
+            }
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEND) {
+                    submitPrompt(text.toString())
+                    true
+                } else false
+            }
+        }
+
+        micBtn = Button(this).apply {
+            text = "🎤"
+            textSize = 14f
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(10.dp(), 6.dp(), 10.dp(), 6.dp())
+            setOnClickListener { toggleVoice() }
+        }
+
+        val goBtn = Button(this).apply {
+            text = "▶"
+            textSize = 13f
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(10.dp(), 6.dp(), 10.dp(), 6.dp())
+            setOnClickListener { submitPrompt(inputField.text.toString()) }
+        }
+
+        stopBtn = Button(this).apply {
+            text = "STOP"
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#DC2626"))
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(10.dp(), 6.dp(), 10.dp(), 6.dp())
+            visibility = View.GONE
+            setOnClickListener { stopCurrentTask() }
+        }
+
+        inputRow.addView(inputField)
+        inputRow.addView(micBtn)
+        inputRow.addView(goBtn)
+        inputRow.addView(stopBtn)
+
+        // Sensitive action confirmation row (hidden by default)
+        confirmRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 8.dp(), 0, 0)
+            visibility = View.GONE
+        }
+        confirmPrompt = TextView(this).apply {
+            setTextColor(Color.parseColor("#FDE047"))
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val allowBtn = Button(this).apply {
+            text = "Allow"
+            textSize = 11f
+            setOnClickListener { resolveConfirmation(true) }
+        }
+        val denyBtn = Button(this).apply {
+            text = "Cancel"
+            textSize = 11f
+            setOnClickListener { resolveConfirmation(false) }
+        }
+        confirmRow.addView(confirmPrompt)
+        confirmRow.addView(allowBtn)
+        confirmRow.addView(denyBtn)
+
+        hudContainer.addView(topRow)
+        hudContainer.addView(inputRow)
+        hudContainer.addView(confirmRow)
+
+        hudParams = WindowManager.LayoutParams(
+            (resources.displayMetrics.widthPixels * 0.92f).toInt(),
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = 32.dp()
+        }
+
+        // Make top bar draggable so user can move HUD out of the way
+        var startY = 0
+        var touchY = 0f
+        topRow.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    startY = hudParams.y
+                    touchY = event.rawY
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    hudParams.y = (startY + (event.rawY - touchY).toInt()).coerceAtLeast(0)
+                    windowManager.updateViewLayout(hudContainer, hudParams)
+                    true
+                }
+                else -> false
+            }
+        }
+
+        windowManager.addView(hudContainer, hudParams)
+    }
+
+    private fun hideKeyboardAndReleaseFocus() {
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.hideSoftInputFromWindow(inputField.windowToken, 0)
+        inputField.clearFocus()
+        setHudFocusable(false)
+    }
+
+    private fun toggleVoice() {
+        if (isListening) {
+            speechRecognizer?.stopListening()
+            isListening = false
+            micBtn.text = "🎤"
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            statusLabel.text = "Voice recognition unavailable on device"
+            return
+        }
+        if (speechRecognizer == null) {
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        statusLabel.text = "Listening..."
+                    }
+                    override fun onResults(results: Bundle?) {
+                        isListening = false
+                        micBtn.text = "🎤"
+                        val spoken = results
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                            ?.trim()
+                            .orEmpty()
+                        if (spoken.isNotEmpty()) {
+                            submitPrompt(spoken)
+                        }
+                    }
+                    override fun onError(error: Int) {
+                        isListening = false
+                        micBtn.text = "🎤"
+                        statusLabel.text = "Voice error ($error) — try again"
+                    }
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() {}
+                    override fun onPartialResults(partialResults: Bundle?) {}
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+            }
+        }
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        }
+        isListening = true
+        micBtn.text = "⏹"
+        speechRecognizer?.startListening(intent)
+    }
+
+    private fun submitPrompt(raw: String) {
+        val prompt = raw.trim()
+        if (prompt.isEmpty()) return
+        inputField.setText("")
+        hideKeyboardAndReleaseFocus()
+
+        // If already running, treat new input as live mid-task steering!
+        if (agentJob?.isActive == true) {
+            steeringQueue.add(prompt)
+            statusLabel.text = "Steering: $prompt"
+            return
+        }
+
+        startAgentLoop(prompt)
+    }
+
+    private fun startAgentLoop(goal: String) {
+        val apiKey = AgentPrefs.getApiKey(this)
+        if (apiKey.isBlank()) {
+            statusLabel.text = "Set your Gemini API key in SkyPilot app first"
+            return
+        }
+        val acc = AgentBus.accessibilityService
+        if (acc == null) {
+            statusLabel.text = "Enable SkyPilot Accessibility Service first"
+            return
+        }
+
+        steeringQueue.clear()
+        annotationView.clearAll()
+        stopBtn.visibility = View.VISIBLE
+        statusLabel.text = "Starting: $goal"
+
+        val client = GeminiAgentClient(apiKey, AgentPrefs.getModel(this))
+        val speed = AgentPrefs.getSpeed(this)
+        val mode = AgentPrefs.getMode(this)
+
+        agentJob = scope.launch {
+            val history = mutableListOf<String>()
+            try {
+                for (step in 1..20) {
+                    statusLabel.text = "Step $step: Looking at screen..."
+                    val screenshot = acc.captureScreenJpeg()
+                    val uiTree = acc.dumpInteractiveUiTree()
+
+                    val turn = client.nextStep(
+                        goal = goal,
+                        steeringNotes = steeringQueue.toList(),
+                        history = history,
+                        uiTreeSummary = uiTree,
+                        screenshotJpeg = screenshot,
+                        mode = mode
+                    )
+                    statusLabel.text = turn.statusText
+
+                    for (action in turn.actions) {
+                        if (action.sensitive && mode == AgentMode.ACT_AND_GUIDE) {
+                            val approved = requestUserConfirmation(
+                                "Confirm ${action.type}: ${action.text.ifBlank { "sensitive action" }}?"
+                            )
+                            if (!approved) {
+                                statusLabel.text = "Cancelled by user"
+                                return@launch
+                            }
+                        }
+                        executeAction(acc, action, speed, mode)
+                        history.add("step $step: ${action.type}(${action.x},${action.y}) ${action.text}")
+                        delay(speed.stepDelayMs)
+                    }
+
+                    if (turn.done) {
+                        statusLabel.text = "Done: ${turn.statusText}"
+                        break
+                    }
+                }
+            } catch (t: Throwable) {
+                statusLabel.text = "Stopped: ${t.message?.take(60) ?: "error"}"
+            } finally {
+                stopBtn.visibility = View.GONE
+                confirmRow.visibility = View.GONE
+            }
+        }
+    }
+
+    private suspend fun executeAction(
+        acc: SkyPilotAccessibilityService,
+        action: AgentAction,
+        speed: AgentSpeed,
+        mode: AgentMode
+    ) {
+        val xNorm = action.x / 1000f
+        val yNorm = action.y / 1000f
+
+        when (action.type) {
+            "annotate_circle" -> {
+                annotationView.addAnnotation(
+                    OverlayAnnotation("circle", xNorm, yNorm, radiusPx = action.radius.toFloat(), label = action.text)
+                )
+            }
+            "annotate_arrow" -> {
+                annotationView.addAnnotation(
+                    OverlayAnnotation("arrow", xNorm, yNorm, action.x2 / 1000f, action.y2 / 1000f, label = action.text)
+                )
+            }
+            "annotate_text" -> {
+                annotationView.addAnnotation(
+                    OverlayAnnotation("text", xNorm, yNorm, label = action.text)
+                )
+            }
+            "wait" -> delay(action.durationMs)
+            else -> {
+                if (mode == AgentMode.GUIDE_ONLY) return
+                when (action.type) {
+                    "tap" -> {
+                        annotationView.addAnnotation(OverlayAnnotation("tap_ripple", xNorm, yNorm, ttlMs = 700L))
+                        acc.performTap(action.x, action.y)
+                    }
+                    "double_tap" -> {
+                        annotationView.addAnnotation(OverlayAnnotation("tap_ripple", xNorm, yNorm, ttlMs = 700L))
+                        acc.performTap(action.x, action.y)
+                        delay(90L)
+                        acc.performTap(action.x, action.y)
+                    }
+                    "long_press" -> {
+                        annotationView.addAnnotation(OverlayAnnotation("tap_ripple", xNorm, yNorm, ttlMs = 900L))
+                        acc.performTap(action.x, action.y, durationMs = 650L)
+                    }
+                    "swipe" -> acc.performSwipe(action.x, action.y, action.x2, action.y2, speed.swipeDurationMs)
+                    "type_text" -> acc.performTypeText(action.text)
+                    "back" -> acc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                    "home" -> acc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+                    "recents" -> acc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
+                    "open_app" -> acc.openAppByName(action.appName)
+                }
+            }
+        }
+    }
+
+    private suspend fun requestUserConfirmation(prompt: String): Boolean {
+        val deferred = CompletableDeferred<Boolean>()
+        pendingConfirm = deferred
+        confirmPrompt.text = prompt
+        confirmRow.visibility = View.VISIBLE
+        return try {
+            deferred.await()
+        } finally {
+            confirmRow.visibility = View.GONE
+            pendingConfirm = null
+        }
+    }
+
+    private fun resolveConfirmation(allowed: Boolean) {
+        pendingConfirm?.complete(allowed)
+    }
+
+    private fun stopCurrentTask() {
+        if (isListening) {
+            speechRecognizer?.stopListening()
+            isListening = false
+            micBtn.text = "🎤"
+        }
+        pendingConfirm?.complete(false)
+        agentJob?.cancel()
+        agentJob = null
+        annotationView.clearAll()
+        stopBtn.visibility = View.GONE
+        confirmRow.visibility = View.GONE
+        statusLabel.text = "Stopped — ready for next command"
+    }
+}
