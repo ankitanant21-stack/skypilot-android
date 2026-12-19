@@ -2,6 +2,7 @@ package com.skypilot.agent
 
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -66,24 +67,43 @@ class GeminiAgentClient(
             put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
             put(
                 "generationConfig",
-                JSONObject()
-                    .put("responseMimeType", "application/json")
+                JSONObject().put("responseMimeType", "application/json")
             )
         }
 
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
-        val req = Request.Builder()
-            .url(url)
-            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
+        val payloadStr = payload.toString()
+        val mediaType = "application/json; charset=utf-8".toMediaType()
+        val fallbackModel = if (model == "gemini-3.6-flash") "gemini-3.5-flash-lite" else "gemini-3.6-flash"
+        val attempts = listOf(model, model, fallbackModel, fallbackModel)
+        var lastErr = "Unknown Gemini API error"
 
-        http.newCall(req).execute().use { resp ->
-            val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("Gemini API ${resp.code}: ${body.take(300)}")
+        for ((idx, candidateModel) in attempts.withIndex()) {
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/$candidateModel:generateContent?key=$apiKey"
+            val req = Request.Builder()
+                .url(url)
+                .post(payloadStr.toRequestBody(mediaType))
+                .build()
+
+            http.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (resp.isSuccessful) {
+                    return@withContext parseResponse(body)
+                }
+                val cleanMsg = runCatching {
+                    JSONObject(body).optJSONObject("error")?.optString("message").orEmpty()
+                }.getOrDefault("").ifBlank { body.take(120) }
+                lastErr = "API ${resp.code}:$cleanMsg"
+
+                if (resp.code in listOf(429, 500, 502, 503, 504) && idx < attempts.lastIndex) {
+                    delay(1500L * (idx + 1))
+                } else if (resp.code == 404 && idx < attempts.lastIndex) {
+                    delay(200L)
+                } else {
+                    throw IllegalStateException(lastErr)
+                }
             }
-            parseResponse(body)
         }
+        throw IllegalStateException(lastErr)
     }
 
     private fun buildSystemPrompt(mode: AgentMode): String = """
@@ -93,8 +113,7 @@ class GeminiAgentClient(
         - x=0 is left edge, x=1000 is right edge
         - y=0 is top edge, y=1000 is bottom edge
 
-        CURRENT MODE: ${mode.name}
-        ${if (mode == AgentMode.GUIDE_ONLY) "GUIDE_ONLY is active: NEVER emit tap/swipe/type_text/open_app. ONLY emit annotate_circle, annotate_arrow, annotate_text, and set done=true once you have shown the user where to tap." else "ACT_AND_GUIDE is active: You may execute device actions and also draw helpful annotations."}
+        CURRENT MODE: ${mode.name}${if (mode == AgentMode.GUIDE_ONLY) "GUIDE_ONLY is active: NEVER emit tap/swipe/type_text/open_app. ONLY emit annotate_circle, annotate_arrow, annotate_text, and set done=true once you have shown the user where to tap." else "ACT_AND_GUIDE is active: You may execute device actions and also draw helpful annotations."}
 
         Return ONLY valid JSON matching this schema:
         {
