@@ -14,6 +14,8 @@ import android.os.IBinder
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -32,6 +34,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 class FloatingHudService : Service() {
 
@@ -43,16 +46,30 @@ class FloatingHudService : Service() {
     private lateinit var inputField: EditText
     private lateinit var micBtn: Button
     private lateinit var stopBtn: Button
+    private lateinit var wakeBtn: TextView
+    private lateinit var voiceToggleBtn: TextView
     private lateinit var confirmRow: LinearLayout
     private lateinit var confirmPrompt: TextView
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var agentJob: Job? = null
+    private var wakeRestartJob: Job? = null
     private var speechRecognizer: SpeechRecognizer? = null
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+
     private var isListening = false
+    private var wakeModeEnabled = false
+    private var awaitingCommandAfterWake = false
+    private var voiceRepliesEnabled = true
 
     private val steeringQueue = mutableListOf<String>()
     private var pendingConfirm: CompletableDeferred<Boolean>? = null
+
+    private val wakeRegex = Regex(
+        """^\s*(hi|hey|hello|ok|okay)\s+(sky\s*pilot|skypilot|pilot)\b[,\s]*""",
+        RegexOption.IGNORE_CASE
+    )
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -60,6 +77,7 @@ class FloatingHudService : Service() {
         super.onCreate()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         startForeground(101, buildNotification())
+        initTts()
         attachAnnotationLayer()
         attachFloatingHud()
         AgentBus.isHudRunning.value = true
@@ -67,12 +85,59 @@ class FloatingHudService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        wakeModeEnabled = false
+        wakeRestartJob?.cancel()
         stopCurrentTask()
         speechRecognizer?.destroy()
+        tts?.stop()
+        tts?.shutdown()
         runCatching { windowManager.removeView(hudContainer) }
         runCatching { windowManager.removeView(annotationView) }
         scope.cancel()
         AgentBus.isHudRunning.value = false
+    }
+
+    private fun initTts() {
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                tts?.language = Locale.US
+                tts?.setSpeechRate(1.05f)
+                ttsReady = true
+            }
+        }
+        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {}
+            override fun onDone(utteranceId: String?) {
+                if (utteranceId == "wake_reply") {
+                    scope.launch {
+                        awaitingCommandAfterWake = true
+                        startListeningInternal()
+                    }
+                } else if (wakeModeEnabled && agentJob?.isActive != true) {
+                    scheduleWakeListen(450L)
+                }
+            }
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) {
+                if (wakeModeEnabled) scheduleWakeListen(700L)
+            }
+        })
+    }
+
+    private fun speak(message: String, utteranceId: String = "status") {
+        if (!voiceRepliesEnabled || !ttsReady || message.isBlank()) {
+            if (utteranceId == "wake_reply") {
+                awaitingCommandAfterWake = true
+                startListeningInternal()
+            }
+            return
+        }
+        if (isListening) {
+            speechRecognizer?.cancel()
+            isListening = false
+            micBtn.text = "🎤"
+        }
+        tts?.speak(message, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
     }
 
     private fun buildNotification(): Notification {
@@ -83,7 +148,7 @@ class FloatingHudService : Service() {
         )
         return Notification.Builder(this, channelId)
             .setContentTitle("SkyPilot is active")
-            .setContentText("Tap the floating bar to speak or type a task.")
+            .setContentText("Say 'Hi SkyPilot' or tap the floating bar.")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .build()
     }
@@ -102,10 +167,6 @@ class FloatingHudService : Service() {
         windowManager.addView(annotationView, params)
     }
 
-    /**
-     * Toggle window focusability so the HUD doesn't steal focus from underlying apps
-     * while the agent is reading rootInActiveWindow or typing into another app.
-     */
     private fun setHudFocusable(focusable: Boolean) {
         if (!::hudParams.isInitialized || !hudContainer.isAttachedToWindow) return
         val newFlags = if (focusable) {
@@ -134,31 +195,50 @@ class FloatingHudService : Service() {
             elevation = 12f * dp
         }
 
-        // Top row: drag handle + status + close HUD
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
         statusLabel = TextView(this).apply {
-            text = "SkyPilot ready — speak or type"
+            text = "SkyPilot ready — tap 👂 for 'Hi SkyPilot'"
             setTextColor(Color.parseColor("#E2E8F0"))
             textSize = 13f
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        wakeBtn = TextView(this).apply {
+            text = "👂"
+            textSize = 16f
+            alpha = 0.45f
+            setPadding(8.dp(), 2.dp(), 8.dp(), 2.dp())
+            setOnClickListener { toggleWakeMode() }
+        }
+
+        voiceToggleBtn = TextView(this).apply {
+            text = "🔊"
+            textSize = 16f
+            setPadding(6.dp(), 2.dp(), 8.dp(), 2.dp())
+            setOnClickListener {
+                voiceRepliesEnabled = !voiceRepliesEnabled
+                text = if (voiceRepliesEnabled) "🔊" else "🔇"
+                if (!voiceRepliesEnabled) tts?.stop()
+            }
         }
 
         val closeBtn = TextView(this).apply {
             text = "✕"
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 15f
-            setPadding(10.dp(), 2.dp(), 4.dp(), 2.dp())
+            setPadding(8.dp(), 2.dp(), 4.dp(), 2.dp())
             setOnClickListener { stopSelf() }
         }
 
         topRow.addView(statusLabel)
+        topRow.addView(wakeBtn)
+        topRow.addView(voiceToggleBtn)
         topRow.addView(closeBtn)
 
-        // Input row: text box + Mic + Go + Stop
         val inputRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -228,7 +308,6 @@ class FloatingHudService : Service() {
         inputRow.addView(goBtn)
         inputRow.addView(stopBtn)
 
-        // Sensitive action confirmation row (hidden by default)
         confirmRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -269,7 +348,6 @@ class FloatingHudService : Service() {
             y = 32.dp()
         }
 
-        // Make top bar draggable so user can move HUD out of the way
         var startY = 0
         var touchY = 0f
         topRow.setOnTouchListener { _, event ->
@@ -291,6 +369,35 @@ class FloatingHudService : Service() {
         windowManager.addView(hudContainer, hudParams)
     }
 
+    private fun toggleWakeMode() {
+        wakeModeEnabled = !wakeModeEnabled
+        wakeBtn.alpha = if (wakeModeEnabled) 1.0f else 0.45f
+        if (wakeModeEnabled) {
+            statusLabel.text = "Wake mode ON — say 'Hi SkyPilot'"
+            speak("Wake mode on. Say Hi SkyPilot anytime.")
+        } else {
+            wakeRestartJob?.cancel()
+            awaitingCommandAfterWake = false
+            if (isListening) {
+                speechRecognizer?.cancel()
+                isListening = false
+                micBtn.text = "🎤"
+            }
+            statusLabel.text = "Wake mode OFF"
+        }
+    }
+
+    private fun scheduleWakeListen(delayMs: Long) {
+        wakeRestartJob?.cancel()
+        if (!wakeModeEnabled) return
+        wakeRestartJob = scope.launch {
+            delay(delayMs)
+            if (wakeModeEnabled && !isListening && agentJob?.isActive != true) {
+                startListeningInternal()
+            }
+        }
+    }
+
     private fun hideKeyboardAndReleaseFocus() {
         val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
         imm.hideSoftInputFromWindow(inputField.windowToken, 0)
@@ -302,9 +409,15 @@ class FloatingHudService : Service() {
         if (isListening) {
             speechRecognizer?.stopListening()
             isListening = false
+            awaitingCommandAfterWake = false
             micBtn.text = "🎤"
             return
         }
+        awaitingCommandAfterWake = true
+        startListeningInternal()
+    }
+
+    private fun startListeningInternal() {
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             statusLabel.text = "Voice recognition unavailable on device"
             return
@@ -313,8 +426,13 @@ class FloatingHudService : Service() {
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
                 setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {
-                        statusLabel.text = "Listening..."
+                        statusLabel.text = if (awaitingCommandAfterWake) {
+                            "Listening for your command..."
+                        } else {
+                            "Listening for 'Hi SkyPilot'..."
+                        }
                     }
+
                     override fun onResults(results: Bundle?) {
                         isListening = false
                         micBtn.text = "🎤"
@@ -323,15 +441,20 @@ class FloatingHudService : Service() {
                             ?.firstOrNull()
                             ?.trim()
                             .orEmpty()
-                        if (spoken.isNotEmpty()) {
-                            submitPrompt(spoken)
-                        }
+                        handleSpokenText(spoken)
                     }
+
                     override fun onError(error: Int) {
                         isListening = false
                         micBtn.text = "🎤"
-                        statusLabel.text = "Voice error ($error) — try again"
+                        if (wakeModeEnabled && agentJob?.isActive != true) {
+                            awaitingCommandAfterWake = false
+                            scheduleWakeListen(900L)
+                        } else {
+                            statusLabel.text = "Voice error ($error) — tap 🎤 again"
+                        }
                     }
+
                     override fun onBeginningOfSpeech() {}
                     override fun onRmsChanged(rmsdB: Float) {}
                     override fun onBufferReceived(buffer: ByteArray?) {}
@@ -350,16 +473,44 @@ class FloatingHudService : Service() {
         speechRecognizer?.startListening(intent)
     }
 
+    private fun handleSpokenText(spoken: String) {
+        if (spoken.isEmpty()) {
+            if (wakeModeEnabled) scheduleWakeListen(600L)
+            return
+        }
+
+        val wakeMatch = wakeRegex.find(spoken)
+        if (wakeMatch != null) {
+            val remainder = spoken.substring(wakeMatch.range.last + 1).trim()
+            if (remainder.isEmpty()) {
+                statusLabel.text = "Hi! I'm listening..."
+                speak("Hi! I'm listening. What would you like me to do?", utteranceId = "wake_reply")
+            } else {
+                awaitingCommandAfterWake = false
+                speak("On it!")
+                submitPrompt(remainder)
+            }
+            return
+        }
+
+        if (awaitingCommandAfterWake || !wakeModeEnabled) {
+            awaitingCommandAfterWake = false
+            submitPrompt(spoken)
+        } else {
+            scheduleWakeListen(500L)
+        }
+    }
+
     private fun submitPrompt(raw: String) {
         val prompt = raw.trim()
         if (prompt.isEmpty()) return
         inputField.setText("")
         hideKeyboardAndReleaseFocus()
 
-        // If already running, treat new input as live mid-task steering!
         if (agentJob?.isActive == true) {
             steeringQueue.add(prompt)
             statusLabel.text = "Steering: $prompt"
+            speak("Got it, adjusting.")
             return
         }
 
@@ -370,14 +521,17 @@ class FloatingHudService : Service() {
         val apiKey = AgentPrefs.getApiKey(this)
         if (apiKey.isBlank()) {
             statusLabel.text = "Set your Gemini API key in SkyPilot app first"
+            speak("Please set your Gemini API key in SkyPilot first.")
             return
         }
         val acc = AgentBus.accessibilityService
         if (acc == null) {
             statusLabel.text = "Enable SkyPilot Accessibility Service first"
+            speak("Please enable SkyPilot Accessibility Service first.")
             return
         }
 
+        wakeRestartJob?.cancel()
         steeringQueue.clear()
         annotationView.clearAll()
         stopBtn.visibility = View.VISIBLE
@@ -407,11 +561,12 @@ class FloatingHudService : Service() {
 
                     for (action in turn.actions) {
                         if (action.sensitive && mode == AgentMode.ACT_AND_GUIDE) {
-                            val approved = requestUserConfirmation(
-                                "Confirm ${action.type}: ${action.text.ifBlank { "sensitive action" }}?"
-                            )
+                            val promptMsg = "Confirm ${action.type}: ${action.text.ifBlank { "sensitive action" }}?"
+                            speak("Should I proceed with ${action.type}?")
+                            val approved = requestUserConfirmation(promptMsg)
                             if (!approved) {
                                 statusLabel.text = "Cancelled by user"
+                                speak("Cancelled.")
                                 return@launch
                             }
                         }
@@ -422,14 +577,17 @@ class FloatingHudService : Service() {
 
                     if (turn.done) {
                         statusLabel.text = "Done: ${turn.statusText}"
+                        speak(turn.statusText.ifBlank { "All done!" })
                         break
                     }
                 }
             } catch (t: Throwable) {
-                statusLabel.text = "Stopped: ${t.message?.take(60) ?: "error"}"
+                statusLabel.text = "Stopped: ${t.message?.take(80) ?: "error"}"
+                speak("I ran into an error and stopped.")
             } finally {
                 stopBtn.visibility = View.GONE
                 confirmRow.visibility = View.GONE
+                if (wakeModeEnabled) scheduleWakeListen(1200L)
             }
         }
     }
