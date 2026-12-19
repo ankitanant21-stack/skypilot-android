@@ -13,7 +13,7 @@ import java.util.concurrent.TimeUnit
 
 class GeminiAgentClient(
     private val apiKey: String,
-    private val model: String = "gemini-2.5-flash"
+    private val model: String = "gemini-3.5-flash-lite"
 ) {
     private val http = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -67,7 +67,6 @@ class GeminiAgentClient(
             put(
                 "generationConfig",
                 JSONObject()
-                    .put("temperature", 0.2)
                     .put("responseMimeType", "application/json")
             )
         }
